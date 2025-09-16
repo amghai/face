@@ -116,7 +116,8 @@ public:
 
     // internal cuda data conversion
     NvDsPreProcessStatus preprocessData(
-        const NvDsPreProcessUnit& unit, NvDsPreProcessFormat inFormat, void* outPtr);
+        const NvDsPreProcessUnit& unit, struct _NvDsObjectMeta* obj_meta,
+        NvDsPreProcessFormat inFormat, void* outPtr);
 
 private:
     NvDsPreProcessStatus setDevice();

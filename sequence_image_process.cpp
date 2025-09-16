@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <locale>
 
+#include <opencv2/opencv.hpp>
+
 #include "seq_process_common.h"
 #include "sequence_preprocess_kernel.h"
 
@@ -23,6 +25,7 @@ bool kEnableDebug = std::getenv("DS_CUSTOM_SEQUENC_DEBUG") ? true : false;
 
 /* kEnableDumpROI only works when inter-pool-memory-type=3(NVBUF_MEM_CUDA_UNIFIED) */
 bool kEnableDumpROI = std::getenv("DS_ENABLE_DUMP_ROI") ? true : false;
+bool kEnableDumpAligned = std::getenv("DS_ENABLE_DUMP_ALIGNED_FACE") ? true : false;
 
 namespace {
 // generate key for SrcDestBufMap
@@ -114,6 +117,34 @@ dumpRois(NvDsPreProcessBatch& batch, uint32_t h, uint32_t w, uint32_t c)
         }
         outfile.close();
     }
+}
+
+// align face based on python code
+cv::Mat
+align_face(const cv::Mat& input_img, const std::vector<cv::Point2f>& landmarks)
+{
+    // The desired output image size
+    cv::Size desiredFaceSize(112, 112);
+
+    // The reference landmarks for a 112x112 aligned face.
+    std::vector<cv::Point2f> src_points;
+    src_points.push_back(cv::Point2f(30.2946f + 8.0f, 51.6963f));
+    src_points.push_back(cv::Point2f(65.5318f + 8.0f, 51.5014f));
+    src_points.push_back(cv::Point2f(48.0252f + 8.0f, 71.7366f));
+    src_points.push_back(cv::Point2f(33.5493f + 8.0f, 92.3655f));
+    src_points.push_back(cv::Point2f(62.7299f + 8.0f, 92.2041f));
+
+    // Estimate the similarity transformation matrix.
+    cv::Mat M = cv::estimateAffinePartial2D(landmarks, src_points);
+
+    // Warp the input image to align it.
+    cv::Mat warped_img;
+    if (!M.empty()) {
+        cv::warpAffine(input_img, warped_img, M, desiredFaceSize,
+                       cv::INTER_LINEAR, cv::BORDER_CONSTANT,
+                       cv::Scalar(0, 0, 0));
+    }
+    return warped_img;
 }
 }  // namespace
 
@@ -378,47 +409,129 @@ BufferManager::popReady(ReadyResult& res)
 // Convert and normalize each input cropped ROI image into NCSHW(NCDHW) format.
 NvDsPreProcessStatus
 SequenceImagePreprocess::preprocessData(
-    const NvDsPreProcessUnit& unit, NvDsPreProcessFormat inFormat, void* outPtr)
+    const NvDsPreProcessUnit& unit,
+    NvDsObjectMeta* obj_meta,
+    NvDsPreProcessFormat inFormat,
+    void* outPtr)
 {
-    DSASSERT(unit.converted_frame_ptr);
-    DSASSERT(unit.roi_meta.converted_buffer);
-    bool swapRB = false;
-    void* srcPtr = unit.converted_frame_ptr;
-    if (inFormat == _initParams.tensor_params.network_color_format) {
-        swapRB = false;
+    // 1. Check for landmarks
+    if (!obj_meta || !obj_meta->mask_params.data) {
+        LOG_INFO("No landmark data for an object, skipping alignment.");
+        cudaMemsetAsync(outPtr, 0, _C * _H * _W * sizeof(float), _cuStream);
+        return NVDSPREPROCESS_SUCCESS;
+    }
+
+    // 2. Parse landmarks
+    std::vector<cv::Point2f> landmarks;
+    guint num_joints = obj_meta->mask_params.size / (sizeof(float) * 3);
+    if (num_joints != 5) {
+        LOG_WARNING("Expected 5 landmarks for alignment, but got %d", num_joints);
+        cudaMemsetAsync(outPtr, 0, _C * _H * _W * sizeof(float), _cuStream);
+        return NVDSPREPROCESS_SUCCESS;
+    }
+
+    NvDsBatchMeta* batch_meta = unit.frame_meta->base_meta.batch_meta;
+    gfloat gain = 1.0f;
+    if (obj_meta->mask_params.width > 0 && obj_meta->mask_params.height > 0) {
+        gain = MIN(
+            (gfloat)obj_meta->mask_params.width / batch_meta->muxer_batch_width,
+            (gfloat)obj_meta->mask_params.height / batch_meta->muxer_batch_height);
+    }
+    gfloat pad_x = (obj_meta->mask_params.width - batch_meta->muxer_batch_width * gain) / 2.0;
+    gfloat pad_y = (obj_meta->mask_params.height - batch_meta->muxer_batch_height * gain) / 2.0;
+
+    for (guint i = 0; i < num_joints; ++i) {
+        gfloat xc = (obj_meta->mask_params.data[i * 3 + 0] - pad_x) / gain;
+        gfloat yc = (obj_meta->mask_params.data[i * 3 + 1] - pad_y) / gain;
+        xc -= unit.roi_meta.roi.left;
+        yc -= unit.roi_meta.roi.top;
+        landmarks.push_back(cv::Point2f(xc, yc));
+    }
+
+    // 3. Get input ROI from GPU
+    NvDsPreProcessConvertedBuffer* gpu_buf = unit.roi_meta.converted_buffer;
+    uint32_t inChannel = getChannels(inFormat);
+    int cv_type = (inChannel == 3) ? CV_8UC3 : CV_8UC4;
+    cv::Mat cpu_roi_mat(gpu_buf->height, gpu_buf->width, cv_type);
+
+    CHECK_CUDA_ERR(
+        cudaMemcpy2D(
+            cpu_roi_mat.data, cpu_roi_mat.step, unit.converted_frame_ptr, gpu_buf->pitch,
+            gpu_buf->width * inChannel, gpu_buf->height, cudaMemcpyDeviceToHost),
+        "Failed to copy ROI from GPU to CPU");
+
+    cv::Mat processing_mat;
+    if (inChannel == 4) {
+        cv::cvtColor(cpu_roi_mat, processing_mat, cv::COLOR_RGBA2RGB);
     } else {
+        processing_mat = cpu_roi_mat;
+    }
+
+    bool swapRB = false;
+    // ... (logic to determine swapRB based on network and input formats)
+    if (_initParams.tensor_params.network_color_format != inFormat) {
         switch (_initParams.tensor_params.network_color_format) {
         case NvDsPreProcessFormat_RGB:
-        case NvDsPreProcessFormat_RGBA:
-            if (inFormat == NvDsPreProcessFormat_BGR || inFormat == NvDsPreProcessFormat_BGRx) {
+            if (inFormat == NvDsPreProcessFormat_BGR || inFormat == NvDsPreProcessFormat_BGRx)
                 swapRB = true;
-            }
             break;
         case NvDsPreProcessFormat_BGR:
-        case NvDsPreProcessFormat_BGRx:
-            if (inFormat == NvDsPreProcessFormat_RGB || inFormat == NvDsPreProcessFormat_RGBA) {
+            if (inFormat == NvDsPreProcessFormat_RGB || inFormat == NvDsPreProcessFormat_RGBA)
                 swapRB = true;
-            }
             break;
         default:
-            LOG_ERROR(
-                "network format: %d is not supported.",
-                (int)_initParams.tensor_params.network_color_format);
-            return NVDSPREPROCESS_CUSTOM_LIB_FAILED;
+            break;  // Not supporting other conversions for now
         }
     }
 
-    uint32_t inChannel = getChannels(inFormat);
-    if (inChannel <= 0 || inChannel > 4) {
-        LOG_ERROR("input format is not supported");
-        return NVDSPREPROCESS_CUSTOM_LIB_FAILED;
+    if (swapRB) {
+        cv::cvtColor(processing_mat, processing_mat, cv::COLOR_RGB2BGR);
     }
-    // User can replace and implement different cuda kernels for other order types.
+
+    // 4. Align face
+    cv::Mat aligned_face = align_face(processing_mat, landmarks);
+    if (aligned_face.empty()) {
+        LOG_WARNING("Face alignment failed for an object.");
+        cudaMemsetAsync(outPtr, 0, _C * _H * _W * sizeof(float), _cuStream);
+        return NVDSPREPROCESS_SUCCESS;
+    }
+
+    if (kEnableDumpAligned) {
+        static int dump_count = 0;
+        std::string fileName = "aligned_face_" + std::to_string(unit.frame_num) + "_" +
+                               std::to_string(dump_count++) + ".jpg";
+        cv::imwrite(fileName, aligned_face);
+    }
+
+    // 5. Convert to network format (CHW float) and copy to GPU
+    // Note: This section performs the conversion on the CPU. For higher performance,
+    // consider implementing this conversion and the `align_face` logic in a custom CUDA kernel
+    // to avoid GPU->CPU->GPU data transfers.
+    DSASSERT(aligned_face.rows == (int)_H && aligned_face.cols == (int)_W);
+    DSASSERT(aligned_face.channels() == (int)_C);
+
+    // The `aligned_face` Mat is already in the correct color format (e.g. BGR) if cvtColor was called.
+    // Now, we convert the interleaved HWC layout to the planar CHW layout required by the network.
+    std::vector<float> cpu_float_buf(_C * _H * _W);
+    for (int c = 0; c < (int)_C; c++) {
+        for (int h = 0; h < (int)_H; h++) {
+            for (int w = 0; w < (int)_W; w++) {
+                int src_idx = h * aligned_face.step + w * aligned_face.channels() + c;
+                int dst_idx = c * _H * _W + h * _W + w;
+                // The scales/means are configured for the network's input channels (e.g. BGR),
+                // and since aligned_face is also in BGR, the channel index 'c' matches correctly.
+                cpu_float_buf[dst_idx] =
+                    ((float)aligned_face.data[src_idx] * _scales.d[c]) + _means.d[c];
+            }
+        }
+    }
+
     CHECK_CUDA_ERR(
-        preprocessNCDHW(
-            outPtr, _C, _H, _W, _S, srcPtr, inChannel, unit.roi_meta.converted_buffer->pitch,
-            _scales, _means, swapRB, _cuStream),
-        "preprocessNCDHW failed.");
+        cudaMemcpyAsync(
+            outPtr, cpu_float_buf.data(), cpu_float_buf.size() * sizeof(float),
+            cudaMemcpyHostToDevice, _cuStream),
+        "Failed to copy aligned face to GPU");
+
     return NVDSPREPROCESS_SUCCESS;
 }
 
@@ -636,7 +749,9 @@ SequenceImagePreprocess::prepareTensorData(
         }
         CHECK_PROCESS_ERROR(s, "locate ROI dst buffer address failed");
         CHECK_PROCESS_ERROR(
-            preprocessData(roi, batchIn->scaling_pool_format, dstPatch), "preprocessData failed");
+            preprocessData(
+                roi, (NvDsObjectMeta*)roi.roi_meta.parent, batchIn->scaling_pool_format, dstPatch),
+            "preprocessData failed");
     }
     if (kEnableDumpROI) {
         dumpRois(*batchIn, _H, _W, getChannels(batchIn->scaling_pool_format));

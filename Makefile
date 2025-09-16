@@ -30,7 +30,7 @@ ifeq ($(TARGET_DEVICE),aarch64)
   CFLAGS+= -DPLATFORM_TEGRA
 endif
 
-PKGS:= gstreamer-1.0
+PKGS:= gstreamer-1.0 opencv4
 
 CFLAGS+= -I../../../../includes \
          -I ../../../../gst-plugins/gst-nvdspreprocess/include \
